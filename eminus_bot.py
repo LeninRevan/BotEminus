@@ -1,193 +1,227 @@
-import os
-import json
-import requests
+#!/usr/bin/env python3
+"""
+BotEminus — Monitor automático de tareas, fechas y revisiones en Eminus UV.
+
+Modos de uso:
+  python eminus_bot.py                   # Modo clásico (usa .env en la raíz del proyecto)
+  python eminus_bot.py --bot lenin       # Ejecuta un perfil específico en bots/lenin
+  python eminus_bot.py --all             # Ejecuta todos los perfiles activos en bots/ uno por uno
+  python eminus_bot.py --all --loop 30   # Ejecuta todos los perfiles cada 30 minutos
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from logging.handlers import RotatingFileHandler
+import sys
 import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from dotenv import load_dotenv
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
+from bot.config import BotConfig, load_bot_config
+from bot.notifier import format_notifications, send_notification
+from bot.scraper import scrape_courses
+from bot.storage import CourseDiff, diff_course, load_history, save_history
 
-# =========================
-# VARIABLES
-# =========================
-load_dotenv()
+ROOT_DIR = Path(__file__).resolve().parent
+BOTS_DIR = ROOT_DIR / "bots"
 
-USUARIO = os.getenv("EMINUS_USER")
-PASSWORD = os.getenv("EMINUS_PASS")
-BOT_TOKEN = os.getenv("TG_TOKEN")
-CHAT_ID = os.getenv("TG_CHAT_ID")
 
-URL = "https://eminus.uv.mx"
-DASHBOARD_URL = "https://eminus.uv.mx/eminus4/page/course/list"
+def setup_logger(cfg: BotConfig) -> logging.Logger:
+    logger = logging.getLogger(f"eminus.{cfg.name}")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    logger.propagate = False
 
-# =========================
-# TELEGRAM
-# =========================
-def enviar_telegram(mensaje):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    requests.post(url, data={"chat_id": CHAT_ID, "text": mensaje})
-
-# =========================
-# HISTORIAL
-# =========================
-def cargar_historial():
-    try:
-        with open("tareas.json", "r", encoding="utf-8") as f:
-            return json.load(f)
-    except:
-        return {}
-
-def guardar_historial(data):
-    with open("tareas.json", "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
-
-# =========================
-# NAVEGADOR
-# =========================
-driver = webdriver.Chrome()
-wait = WebDriverWait(driver, 15)
-
-driver.get(URL)
-
-# =========================
-# LOGIN
-# =========================
-wait.until(EC.presence_of_element_located((By.NAME, "username"))).send_keys(USUARIO)
-driver.find_element(By.NAME, "password").send_keys(PASSWORD + Keys.ENTER)
-
-# esperar cursos
-wait.until(
-    EC.presence_of_all_elements_located((By.CSS_SELECTOR, "mat-card.CourseCard .CardHeaderContainer b"))
-)
-
-# =========================
-# PROCESAR CURSOS
-# =========================
-historial = cargar_historial()
-nuevas_global = []
-
-titulos = driver.find_elements(By.CSS_SELECTOR, "mat-card.CourseCard .CardHeaderContainer b")
-total = len(titulos)
-
-for i in range(total):
-
-    titulos = wait.until(
-        EC.presence_of_all_elements_located(
-            (By.CSS_SELECTOR, "mat-card.CourseCard .CardHeaderContainer b")
-        )
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)-7s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    titulo = titulos[i]
-    nombre = titulo.text.strip()
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(formatter)
+    logger.addHandler(console)
 
-    if not nombre:
-        continue
+    cfg.log_path.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = RotatingFileHandler(
+        cfg.log_path,
+        maxBytes=1_000_000,  # 1 MB máx. por archivo
+        backupCount=2,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
 
-    #print(f"\n📘 Entrando a: {nombre}")
+    return logger
 
-    driver.execute_script("arguments[0].scrollIntoView();", titulo)
+
+def get_local_now(tz_name: str) -> datetime:
+    try:
+        return datetime.now(ZoneInfo(tz_name)).replace(tzinfo=None)
+    except Exception:
+        return datetime.now()
+
+
+def run_single_bot(base_dir: Path, name: str | None = None, dry_run: bool = False) -> bool:
+    try:
+        cfg = load_bot_config(base_dir, name=name)
+    except ValueError as exc:
+        print(f"❌ Error de configuración ({base_dir}): {exc}")
+        return False
+
+    if not cfg.enabled:
+        print(f"⏸️  [{cfg.name}] Perfil pausado (ENABLED=false), omitiendo...")
+        return True
+
+    logger = setup_logger(cfg)
+    history, is_first_run = load_history(cfg.storage_path)
+    now = get_local_now(cfg.timezone)
 
     try:
-        driver.execute_script("arguments[0].click();", titulo)
-    except:
-        titulo.click()
+        scraped = scrape_courses(cfg, logger)
+    except Exception as exc:
+        logger.error("[%s] Fallo crítico durante la revisión: %s", cfg.name, exc)
+        return False
 
-    WebDriverWait(driver, 20).until(
-        EC.presence_of_element_located(
-            (By.XPATH, "//span[contains(text(),'Actividades') or contains(text(),'Contenido')]")
+    diffs: dict[str, CourseDiff] = {}
+    updated_history = dict(history)
+
+    for course_name, activities in scraped.items():
+        if activities is None:
+            # Preservar historial anterior si el curso no pudo cargarse
+            if course_name not in updated_history:
+                updated_history[course_name] = {}
+            continue
+
+        course_diff, new_course_map = diff_course(
+            previous=history.get(course_name),
+            current_list=activities,
+            is_first_run=is_first_run,
+            first_run_mode=cfg.first_run_mode,
+            now=now,
         )
+        updated_history[course_name] = new_course_map
+
+        if course_diff.has_changes:
+            diffs[course_name] = course_diff
+
+        logger.info(
+            "[%s] %s: %d actividades (%d nuevas, %d fechas, %d revisiones%s)",
+            cfg.name,
+            course_name,
+            len(activities),
+            len(course_diff.new_activities),
+            len(course_diff.date_changes),
+            len(course_diff.reviews),
+            f", {len(course_diff.pending_first_run)} pendientes" if is_first_run else "",
+        )
+
+    message = format_notifications(diffs, is_first_run=is_first_run)
+
+    if message:
+        if dry_run:
+            logger.info("[%s] Modo --dry-run activo. Mensaje generado:\n%s", cfg.name, message)
+        else:
+            send_notification(cfg, message, logger)
+    else:
+        if is_first_run and cfg.first_run_mode == "pending":
+            logger.info("[%s] Primera revisión completada: ¡sin tareas pendientes sin entregar!", cfg.name)
+        else:
+            logger.info("[%s] Revisión completada. Sin novedades.", cfg.name)
+
+    if not dry_run:
+        save_history(cfg.storage_path, updated_history)
+    return True
+
+
+def discover_bots() -> list[Path]:
+    if not BOTS_DIR.exists():
+        return []
+    return sorted(
+        p for p in BOTS_DIR.iterdir()
+        if p.is_dir() and (p / ".env").exists()
     )
 
-    time.sleep(3)
 
-    try:
-        print(f"📘 Entrando a: {nombre}")
-
-        actividades_btn = WebDriverWait(driver, 20).until(
-            EC.element_to_be_clickable(
-                (By.XPATH, "//a[.//span[contains(text(),'Actividades')]]")
-            )
-        )
-        driver.execute_script("arguments[0].click();", actividades_btn)
-
-        time.sleep(2)
-
-        # Cambiar al iframe real
-        iframe = WebDriverWait(driver, 20).until(
-            EC.presence_of_element_located((By.TAG_NAME, "iframe"))
-        )
-        driver.switch_to.frame(iframe)
-
-        # Esperar a que aparezcan los títulos
-        WebDriverWait(driver, 10).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "h5.card-title"))
-        )
-
-        # Guardar HTML renderizado para inspección
-        with open("debug.html", "w", encoding="utf-8") as f:
-            f.write(driver.page_source)
-
-        # Capturar cada bloque de actividad
-        actividades = driver.find_elements(By.CSS_SELECTOR, "div.col-12.col-md-8")
-
-        tareas_actuales = []
-        for act in actividades:
-            try:
-                titulo = act.find_element(By.CSS_SELECTOR, "h5.card-title").text.strip()
-                # Buscar las fechas dentro de ese bloque
-                fechas = act.find_elements(By.CSS_SELECTOR, "div.detail-row .detail-value")
-                inicio = fechas[0].text.strip() if len(fechas) > 0 else "Sin fecha inicio"
-                fin = fechas[1].text.strip() if len(fechas) > 1 else "Sin fecha fin"
-
-                tareas_actuales.append(f"{titulo} (Inicia: {inicio} | Termina: {fin})")
-            except Exception:
-                continue
-
-        print("📄 Tareas encontradas:", tareas_actuales)
-
-        # Volver al contexto principal
-        driver.switch_to.default_content()
-
-    except Exception as e:
-        print(f"Error en {nombre}: {repr(e)}")
-        tareas_actuales = []
-
-    finally:
-        driver.switch_to.default_content()
-
-    tareas_guardadas = historial.get(nombre, [])
-    nuevas = list(set(tareas_actuales) - set(tareas_guardadas))
-
-    if nuevas:
-        for t in nuevas:
-            nuevas_global.append(f"{nombre} → {t}")
-
-    historial[nombre] = tareas_actuales
-
-    driver.get(DASHBOARD_URL)
-    wait.until(
-        EC.presence_of_all_elements_located(
-            (By.CSS_SELECTOR, "mat-card.CourseCard .CardHeaderContainer b")
-        )
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="BotEminus — Monitor automático de actividades y revisiones en Eminus UV."
     )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--bot",
+        type=str,
+        help="Nombre del perfil dentro de bots/ (ej: --bot lenin) o ruta a una carpeta con .env",
+    )
+    group.add_argument(
+        "--all",
+        action="store_true",
+        help="Ejecuta secuencialmente todos los perfiles configurados en bots/",
+    )
+    parser.add_argument(
+        "--loop",
+        type=int,
+        default=0,
+        metavar="MINUTOS",
+        help="Mantiene el bot corriendo cada N minutos en bucle (ej: --loop 30)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Revisa Eminus y muestra las alertas en consola sin enviar notificaciones ni guardar historial",
+    )
+    return parser.parse_args()
 
-# =========================
-# NOTIFICAR
-# =========================
-if nuevas_global:
-    mensaje = "📚 NUEVAS TAREAS DETECTADAS:\n\n"
-    mensaje += "\n".join(f"• {t}" for t in nuevas_global)
-    enviar_telegram(mensaje)
-    print("\nTiene tareas nuevas, revise su bot de telegram...")
-else:
-    print("\nNo tiene tareas nuevas...")
 
-# =========================
-# GUARDAR HISTORIAL
-# =========================
-guardar_historial(historial)
+def run_cycle(args: argparse.Namespace) -> int:
+    if args.all:
+        bots = discover_bots()
+        if not bots:
+            print("⚠️ No se encontraron perfiles en bots/. Ejecuta 'python setup_bot.py' para crear uno.")
+            return 1
+        all_ok = True
+        for bot_dir in bots:
+            ok = run_single_bot(bot_dir, name=bot_dir.name, dry_run=args.dry_run)
+            all_ok = all_ok and ok
+        return 0 if all_ok else 1
 
-driver.quit()
+    if args.bot:
+        candidate = Path(args.bot)
+        if not candidate.is_dir():
+            candidate = BOTS_DIR / args.bot
+        if not (candidate / ".env").exists():
+            print(f"❌ No se encontró archivo .env en: {candidate}")
+            return 1
+        return 0 if run_single_bot(candidate, name=candidate.name, dry_run=args.dry_run) else 1
+
+    # Modo clásico compatible con BotEminus-demo (usa .env en la raíz del repo)
+    if (ROOT_DIR / ".env").exists():
+        return 0 if run_single_bot(ROOT_DIR, name="default", dry_run=args.dry_run) else 1
+
+    # Si no hay .env en raíz pero sí hay perfiles en bots/, orientar al usuario
+    if discover_bots():
+        print("ℹ️ Detectados perfiles en bots/. Usa '--all' o '--bot <nombre>'.")
+        return 1
+
+    print("❌ No se encontró .env en la raíz ni perfiles en bots/. Ejecuta 'python setup_bot.py'.")
+    return 1
+
+
+def main() -> int:
+    args = parse_args()
+    if args.loop > 0:
+        print(f"🔁 Modo continuo iniciado: revisando cada {args.loop} minutos. (Ctrl+C para salir)")
+        try:
+            while True:
+                run_cycle(args)
+                time.sleep(args.loop * 60)
+        except KeyboardInterrupt:
+            print("\n👋 Bot detenido por el usuario.")
+            return 0
+    return run_cycle(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,1 +1,11 @@
 .env
+bots/
+tareas.json
+debug.html
+*.log
+*.log.*
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
